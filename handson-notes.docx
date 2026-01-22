@@ -1,3 +1,5 @@
+28 DV TF Two VPCs (Different Regions) + VPC Peering + 2 EC2 s
+
 Data.tf
 
 # Declare the data source to get AZs in primary region
