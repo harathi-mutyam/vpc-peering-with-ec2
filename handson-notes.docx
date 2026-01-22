@@ -1,0 +1,714 @@
+Data.tf
+
+# Declare the data source to get AZs in primary region
+data "aws_availability_zones" "primary" {
+  provider = aws.primary
+  state    = "available"
+}
+# Declare the data source to get AZs in secondary region
+
+data "aws_availability_zones" "secondary" {
+  provider = aws.secondary
+  state    = "available"
+}
+
+#fetches Latest Ubuntu 24.04 AMI (per primary region)
+data "aws_ami" "primary_ami" {
+  provider    = aws.primary
+  most_recent = true
+
+  owners = ["099720109477"] # Canonical
+
+  filter {
+    name   = "name"
+    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
+  }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+}
+#ami for secondary vpc
+data "aws_ami" "secondary_ami" {
+  provider    = aws.secondary
+  most_recent = true
+
+  owners = ["099720109477"] # Canonical
+
+  filter {
+    name   = "name"
+    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
+  }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+}
+
+Keypair.tf
+resource "aws_key_pair" "primary_vpckey" {
+  provider   = aws.primary
+  key_name   = "primary_vpc_key"
+  public_key = file("primary_vpc_key.pub") #file("asgkey.pub")
+}
+resource "aws_key_pair" "secondary_vpckey" {
+  provider   = aws.secondary
+  key_name   = "secondary_vpc_key"
+  public_key = file("secondary_vpc_key.pub")
+}
+#in git bash terminal generate keys using ssh-keygen press enter provide name enter enter keypair will created in project folder
+
+Local.tf
+locals {
+  # user data template for primary instance
+  primary_user_data = <<-EOF
+#!/bin/bash
+apt-get update -y
+apt-get install -y apache2
+systemctl start apache2
+systemctl enable apache2
+
+echo "<h1>Primary VPC Instance - ${var.primary}</h1>" > /var/www/html/index.html
+echo "<p>Private IP: $(hostname -I)</p>" >> /var/www/html/index.html
+EOF
+}
+
+locals {
+  # user data template for secondary instance
+  secondary_user_data = <<-EOF
+#!/bin/bash
+apt-get update -y
+apt-get install -y apache2
+systemctl start apache2
+systemctl enable apache2
+
+echo "<h1>Secondary VPC Instance - ${var.secondary}</h1>" > /var/www/html/index.html
+echo "<p>Private IP: $(hostname -I)</p>" >> /var/www/html/index.html
+EOF
+}
+#Local block variables are reusable values inside Terraform configuration.
+
+Main.tf
+resource "aws_vpc" "primary_vpc" {
+  provider             = aws.primary
+  cidr_block           = var.primary_vpc_cidr #"10.0.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags = {
+
+    Name = "primary_vpc"
+  }
+}
+
+resource "aws_internet_gateway" "igw_primaryvpc" {
+  provider = aws.primary
+  vpc_id   = aws_vpc.primary_vpc.id
+  tags = {
+    Name = "IGW-Primary_VPC"
+  }
+}
+
+resource "aws_subnet" "public_subnet_primary" {
+  provider          = aws.primary
+  vpc_id            = aws_vpc.primary_vpc.id
+  cidr_block        = var.publicsubnet_primary_cidr #"10.0.1.0/24"
+  availability_zone = var.primary_vpc_azs[0]
+
+  #availability_zone       = data.aws_availability_zones.primary.names[0]
+
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "Public subnet primary vpc"
+  }
+
+}
+
+resource "aws_subnet" "private_subnet_primary" {
+  provider          = aws.primary
+  vpc_id            = aws_vpc.primary_vpc.id
+  cidr_block        = var.privatesubnet_primary_cidr
+  availability_zone = var.primary_vpc_azs[1]
+  #data.aws_availability_zones.primary.names[1] 
+  tags = {
+    Name = "private subnet primary vpc"
+  }
+
+}
+
+#create route table for primary vpc
+
+resource "aws_route_table" "public_rt_primary" {
+  provider = aws.primary
+  vpc_id   = aws_vpc.primary_vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.igw_primaryvpc.id
+  }
+  tags = {
+    Name = "primary-vpc--public_rt"
+  }
+}
+#create route table association for primary vpc
+resource "aws_route_table_association" "associate-public-rt-primary" {
+  provider       = aws.primary
+  subnet_id      = aws_subnet.public_subnet_primary.id
+  route_table_id = aws_route_table.public_rt_primary.id
+}
+
+resource "aws_route_table" "private_rt_primary" {
+  provider = aws.primary
+  vpc_id   = aws_vpc.primary_vpc.id
+
+  tags = {
+    Name = "primary-vpc--private_rt"
+  }
+}
+
+resource "aws_route_table_association" "associate-private-rt-primary" {
+  provider       = aws.primary
+  subnet_id      = aws_subnet.private_subnet_primary.id
+  route_table_id = aws_route_table.private_rt_primary.id
+}
+
+#secondary vpc
+
+resource "aws_vpc" "secondary_vpc" {
+  provider             = aws.secondary
+  cidr_block           = var.secondary_vpc_cidr #"192.168.0.0/16"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags = {
+
+    Name = "secondary-vpc"
+  }
+}
+
+#resource for internetgateway secondary vpc
+resource "aws_internet_gateway" "igw_secondaryvpc" {
+  provider = aws.secondary
+  vpc_id   = aws_vpc.secondary_vpc.id
+  tags = {
+    Name = "IGW-Secondary_VPC"
+  }
+}
+
+
+
+resource "aws_subnet" "public_subnet_secondary" {
+  provider = aws.secondary
+  vpc_id   = aws_vpc.secondary_vpc.id
+
+  cidr_block              = var.publicsubnet_secondary_cidr
+  map_public_ip_on_launch = true
+  availability_zone       = var.secondary_vpc_azs[0]
+  #availability_zone = data.aws_availability_zones.secondary.names[0]
+
+  tags = {
+    Name = "public subnet secondary vpc"
+  }
+}
+#create route table for primary vpc
+
+resource "aws_route_table" "public_rt_secondary" {
+  provider = aws.secondary
+  vpc_id   = aws_vpc.secondary_vpc.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.igw_secondaryvpc.id
+  }
+  tags = {
+    Name = "secondary-vpc--public_rt"
+  }
+}
+
+#create route table association for secondary vpc
+
+resource "aws_route_table_association" "associate-public-rt-secondary" {
+  provider       = aws.secondary
+  subnet_id      = aws_subnet.public_subnet_secondary.id
+  route_table_id = aws_route_table.public_rt_secondary.id
+}
+
+
+
+#resource block for internetgateway secondary vpc
+
+resource "aws_subnet" "private_subnet_secondary" {
+  provider = aws.secondary
+  vpc_id   = aws_vpc.secondary_vpc.id
+
+  cidr_block = var.privatesubnet_secondary_cidr
+
+  availability_zone = var.secondary_vpc_azs[1] #data.aws_availability_zones.secondary.names[1]
+
+  tags = {
+    Name = "private subnet prisecondarymary vpc"
+  }
+}
+resource "aws_route_table" "private_rt_secondary" {
+  provider = aws.secondary
+
+  vpc_id = aws_vpc.secondary_vpc.id
+  tags = {
+    Name = "secondary-vpc--private_rt"
+  }
+
+}
+
+resource "aws_route_table_association" "associate-private-rt-secondary" {
+  provider       = aws.secondary
+  subnet_id      = aws_subnet.private_subnet_secondary.id
+  route_table_id = aws_route_table.private_rt_secondary.id
+}
+
+
+#VPC Peering Connection
+
+resource "aws_vpc_peering_connection" "primary_to_secondary_peering" {
+  provider    = aws.primary
+  vpc_id      = aws_vpc.primary_vpc.id
+  peer_vpc_id = aws_vpc.secondary_vpc.id
+  peer_region = var.secondary
+  auto_accept = false
+  tags = {
+    Name = "Primary-vpc-Secondary-vpc-peering"
+  }
+
+}
+
+#Accept Peering in Secondary VPC
+
+resource "aws_vpc_peering_connection_accepter" "secondary_vpc_accepter" {
+  provider                  = aws.secondary
+  vpc_peering_connection_id = aws_vpc_peering_connection.primary_to_secondary_peering.id
+
+  auto_accept = true
+  tags = {
+    Name = "Secondary-VPC-Primary-VPC-Peering-Accept"
+  }
+}
+
+#Update public Route Tables for Peering
+
+resource "aws_route" "PrimaryVPC_to_SecondaryVPC" {
+  provider = aws.primary
+  #route_table_id            = aws_route_table.private_rt_primary.id
+  route_table_id            = aws_route_table.public_rt_primary.id
+  destination_cidr_block    = var.secondary_vpc_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection.primary_to_secondary_peering.id
+  depends_on                = [aws_vpc_peering_connection_accepter.secondary_vpc_accepter]
+}
+
+resource "aws_route" "secondaryVPC_to_PrimaryVPC" {
+  provider = aws.secondary
+  #route_table_id            = aws_route_table.private_rt_secondary.id
+  route_table_id            = aws_route_table.public_rt_secondary.id
+  destination_cidr_block    = var.primary_vpc_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection.primary_to_secondary_peering.id
+  depends_on                = [aws_vpc_peering_connection_accepter.secondary_vpc_accepter]
+  #Terraform should wait until the VPC peering is accepted before creating this resource.
+}
+
+/*#Update Private Route Tables for Peering
+resource "aws_route" "PrimaryVPC_to_SecondaryVPC" {
+  provider                  = aws.primary
+  route_table_id            = aws_route_table.private_rt_primary.id
+  destination_cidr_block    = var.secondary_vpc_cidr
+  vpc_peering_connection_id = aws_vpc_peering_connection.primary_to_secondary_peering.id
+}
+
+resource "aws_route" "secondaryVPC_to_PrimaryVPC" {
+  provider                  = aws.secondary
+  route_table_id            = aws_route_table.private_rt_secondary.id
+  destination_cidr_block    = var.primary_vpc_cidr  
+  vpc_peering_connection_id = aws_vpc_peering_connection.primary_to_secondary_peering.id
+}*/
+
+#security group for primary VPC EC2 instance
+resource "aws_security_group" "primary_sg" {
+  provider    = aws.primary
+  name        = "primary-vpc-sg"
+  description = "security group for primary vpc ec2 instance"
+  vpc_id      = aws_vpc.primary_vpc.id
+  ingress {
+    description = "ssh from anywhere" #"ssh from my IP"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    description = "HTTP from anywhere"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    description = "ICMP from secondary VPC"
+    from_port   = -1
+    to_port     = -1
+    protocol    = "icmp"
+    cidr_blocks = [var.secondary_vpc_cidr]
+
+  }
+  ingress {
+    description = "All traffic from Secondary VPC"
+    from_port   = 0
+    to_port     = 65535
+    protocol    = "tcp"
+    cidr_blocks = [var.secondary_vpc_cidr]
+
+  }
+  egress {
+    description = "Allow all outbound traffic"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  tags = {
+    Name = "Primary-VPC-SG"
+    # Environment = "Demo"
+  }
+
+}
+
+#security group for secondary VPC EC2 instance
+
+resource "aws_security_group" "secondary_sg" {
+  provider    = aws.secondary
+  name        = "secondary-vpc-sg"
+  description = "security group for secondary vpc ec2 instance"
+  vpc_id      = aws_vpc.secondary_vpc.id
+  ingress {
+    description = "ssh from anywhere" #"ssh from my IP"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    description = "HTTP from anywhere"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    description = "ICMP from primary VPC"
+    from_port   = -1
+    to_port     = -1
+    protocol    = "icmp"
+    cidr_blocks = [var.primary_vpc_cidr]
+
+  }
+  ingress {
+    description = "All traffic from primary VPC"
+    from_port   = 0
+    to_port     = 65535
+    protocol    = "tcp"
+    cidr_blocks = [var.primary_vpc_cidr]
+
+  }
+  egress {
+    description = "Allow all outbound traffic"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  tags = {
+    Name = "Secondary-VPC-SG"
+    # Environment = "Demo"
+  }
+
+}
+
+#EC2 Instance for Primary_VPC
+resource "aws_instance" "primary_instance" {
+  provider               = aws.primary
+  ami                    = data.aws_ami.primary_ami.id
+  instance_type          = var.instance_type
+  subnet_id              = aws_subnet.public_subnet_primary.id
+  vpc_security_group_ids = [aws_security_group.primary_sg.id]
+  key_name               = aws_key_pair.primary_vpckey.key_name #var.primary_key_name
+  user_data              = local.primary_user_data
+  tags = {
+    Name = "Primary-VPC-Ec2"
+    #Region = var.primary
+    #Environment = "Demo"
+  }
+  depends_on = [aws_vpc_peering_connection_accepter.secondary_vpc_accepter, aws_key_pair.primary_vpckey]
+}
+#EC2 Instance for Secondary_VPC
+resource "aws_instance" "secondary_instance" {
+  provider               = aws.secondary
+  ami                    = data.aws_ami.secondary_ami.id
+  instance_type          = var.instance_type
+  subnet_id              = aws_subnet.public_subnet_secondary.id
+  vpc_security_group_ids = [aws_security_group.secondary_sg.id]
+  key_name               = aws_key_pair.secondary_vpckey.key_name #var.secondary_key_name
+  user_data              = local.secondary_user_data
+  tags = {
+    Name = "Secondary-VPC-Ec2"
+    #Region = var.primary
+    #Environment = "Demo"
+  }
+  depends_on = [aws_vpc_peering_connection_accepter.secondary_vpc_accepter, aws_key_pair.secondary_vpckey]
+}
+
+
+Output.tf
+output "primary_vpc_id" {
+  value = aws_vpc.primary_vpc.id
+
+}
+output "secondary_vpc_id" {
+  value = aws_vpc.secondary_vpc.id
+
+}
+output "vpc_peering_id" {
+  value = aws_vpc_peering_connection.primary_to_secondary_peering.id
+
+}
+#The output block is mainly used to display important values (like IDs or IPs) after Terraform creates resources.
+#Outputs from one module can be used as inputs to another module.
+#You can fetch outputs anytime
+
+Provider.tf
+
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.primary #"us-east-1"
+  alias  = "primary"
+}
+provider "aws" {
+  region = var.secondary #"us-west-1"
+  alias  = "secondary"
+
+}
+
+
+
+Variables.tf
+variable "primary" {
+  type = string
+  #default = "us-east-1"
+
+}
+variable "secondary" {
+  type = string
+  #default = "us-west-1"
+  #default = "eu-central-1"
+}
+variable "my_ip" {
+  description = "Your IP fror ssh"
+  type        = string
+  #default     = "87.154.160.239/32"
+
+}
+
+variable "primary_vpc_cidr" {
+  description = "CIDR block for primary vpc"
+  type        = string
+  #default     = "10.0.0.0/16"
+}
+
+variable "secondary_vpc_cidr" {
+  description = "CIDR block for secondary VPC"
+  type        = string
+  #default     = "192.168.0.0/16"
+}
+variable "publicsubnet_primary_cidr" {
+  description = "public subnet CIDR block for primary vpc"
+  type        = string
+  # default     = "10.0.1.0/24"
+}
+variable "privatesubnet_primary_cidr" {
+  description = "public subnet CIDR block for primary vpc"
+  type        = string
+  #default     = "10.0.2.0/24"
+}
+
+variable "publicsubnet_secondary_cidr" {
+  description = "private subnet CIDR block for secondary vpc"
+  type        = string
+  #default     = "192.168.2.0/24"
+}
+
+
+variable "privatesubnet_secondary_cidr" {
+  description = "private subnet CIDR block for secondary vpc"
+  type        = string
+  #default     = "192.168.3.0/24"
+}
+#subnet availability zones for primary vpc
+variable "primary_vpc_azs" {
+  description = "subnet availability zones for primary vpc"
+  type        = list(string)
+  #default     = ["us-east-1a", "us-east-1b"]
+}
+
+#subnet availability zones for secondary vpc
+
+variable "secondary_vpc_azs" {
+  description = "subnet availability zone for secondary vpc"
+  type        = list(string)
+  #default     = ["us-west-1a","us-west-1c"]
+  #default = ["eu-central-1a", "eu-central-1b"]
+
+}
+/*variable "secondary_vpc_az_1" {
+  description = "subnet availability zone for secondary vpc"
+  type        = string
+  default     = "us-west-1c"
+}*/
+
+variable "instance_type" {
+  description = "EC2 instance Type"
+  type        = string
+  # default     = "t2.micro"
+}
+variable "primary_key_name" {
+  description = "Name of SSh key pair for primary VPC instance"
+  type        = string
+  #default     = "primary_vpc_key"
+}
+variable "secondary_key_name" {
+  description = "Name of SSh key pair for secondary VPC instance"
+  type        = string
+  #default     = "secondary_vpc_key"
+}
+
+terraform.tfvars
+# Regions
+primary   = "us-east-1"
+secondary = "eu-central-1"
+
+# Your public IP for SSH
+my_ip = "87.154.160.239/32"
+
+# VPC CIDR blocks
+primary_vpc_cidr   = "10.0.0.0/16"
+secondary_vpc_cidr = "192.168.0.0/16"
+
+# Subnet CIDR blocks
+publicsubnet_primary_cidr    = "10.0.1.0/24"
+privatesubnet_primary_cidr   = "10.0.2.0/24"
+publicsubnet_secondary_cidr  = "192.168.2.0/24"
+privatesubnet_secondary_cidr = "192.168.3.0/24"
+
+# Availability Zones
+primary_vpc_azs   = ["us-east-1a", "us-east-1b"]
+secondary_vpc_azs = ["eu-central-1a", "eu-central-1b"]
+
+# EC2 instance type
+instance_type = "t2.micro"
+
+# Key pair names
+primary_key_name   = "primary_vpc_key"
+secondary_key_name = "secondary_vpc_key"
+
+
+terraform init
+terraform fmt
+terraform validate
+terraform apply -auto-approve
+#after test the peering connection destroy it
+Terraform destroy -auto-approve
+
+VPC Peering Connectivity Verification – Step-by-Step Notes
+________________________________________
+1️⃣   Login to AWS Console
+1.	Open a web browser
+2.	Go to https://aws.amazon.com
+3.	Click Sign in to the Console
+4.	Login with your AWS credentials
+________________________________________
+2️⃣   Verify VPCs in Both Regions
+🔹 Primary Region
+1.	Select Primary Region (example: us-east-1)
+2.	Go to VPC → Your VPCs
+3.	Verify Primary VPC is created
+🔹 Secondary Region
+1.	Switch to Secondary Region (example: us-west-1)
+2.	Go to VPC → Your VPCs
+3.	Verify Secondary VPC is created
+________________________________________
+3️⃣   Connect to Primary EC2 Instance
+1.	In Primary Region, go to:
+2.	EC2 → Instances
+3.	Select Primary EC2 Instance
+4.	Click Connect
+5.	Choose EC2 Instance Connect
+6.	Select:
+7.	Connection type: Connect using public IP
+8.	Click Connect
+👉 A browser-based terminal opens.
+________________________________________
+4️⃣   Test Connectivity from Primary → Secondary
+🔹 Ping Secondary EC2 (Private IP)
+Run:
+ping -c 5 <PRIVATE_IP_OF_SECONDARY_EC2>
+✅ Expected result:
+•	Replies received
+•	Shows ICMP connectivity through VPC Peering
+________________________________________
+🔹 Test HTTP Access to Secondary EC2 (Public IP)
+Run:
+curl http://<PUBLIC_IP_OF_SECONDARY_EC2>:80
+✅ Expected result:
+•	HTML output from Apache web server
+•	Confirms HTTP connectivity
+________________________________________
+5️⃣   Connect to Secondary EC2 Instance
+1.	Switch AWS Console to Secondary Region
+2.	Go to:
+3.	EC2 → Instances
+4.	Select Secondary EC2 Instance
+5.	Click Connect
+6.	Choose EC2 Instance Connect
+7.	Select:
+8.	Connection type: Connect using public IP
+9.	Click Connect
+________________________________________
+6️⃣   Test Connectivity from Secondary → Primary
+🔹 Ping Primary EC2 (Private IP)
+Run:
+ping -c 5 <PRIVATE_IP_OF_PRIMARY_EC2>
+✅ Expected result:
+•	Successful replies
+•	Confirms bi-directional VPC peering
+________________________________________
+🔹 Test HTTP Access to Primary EC2 (Public IP)
+Run:
+curl http://<PUBLIC_IP_OF_PRIMARY_EC2>:80
+✅ Expected result:
+•	HTML page served from Primary EC2
+•	Confirms web access
+Notes / Observations
+•	Ping using private IP verifies VPC peering connectivity
+•	Curl using public IP verifies internet gateway + security group
+
